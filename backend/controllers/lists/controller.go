@@ -3,6 +3,7 @@ package lists
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/patrickmn/go-cache"
 	"github.com/rafaelmf3/todo-list/database"
@@ -35,6 +36,7 @@ func NewListService(secret string) ListService {
 }
 
 const MaxListsAmount = 10
+const MaxSimbolsAmount = 50
 
 func (l *listServiceImpl) Create(c *fiber.Ctx) error {
 	claims, err := middleware.Auth(l.secret, c)
@@ -51,11 +53,11 @@ func (l *listServiceImpl) Create(c *fiber.Ctx) error {
 		return err
 	}
 
-	user_id, err := strconv.Atoi(claims.Issuer)
-	bodyData.UserID = uint(user_id)
+	userID, _ := strconv.Atoi(claims.Issuer)
+	bodyData.UserID = uint(userID)
 
 	var count int64
-	database.DB.Model(&models.List{}).Where("user_id=?", bodyData.UserID).Count(&count)
+	database.DB.Model(&models.List{}).Where("user_id=?", claims.Issuer).Count(&count)
 
 	if count >= MaxListsAmount {
 		c.Status(fiber.StatusBadRequest)
@@ -73,8 +75,8 @@ func (l *listServiceImpl) Create(c *fiber.Ctx) error {
 		})
 	}
 
-	l.cache.Delete(fmt.Sprintf("%d", user_id))
-	l.cache.SetDefault(fmt.Sprintf("%d_%d", user_id, bodyData.ID), bodyData)
+	//l.cache.Delete(claims.Issuer)
+	l.cache.SetDefault(fmt.Sprintf("%s_%d", claims.Issuer, bodyData.ID), bodyData)
 
 	return c.JSON(bodyData)
 }
@@ -91,13 +93,11 @@ func (l *listServiceImpl) Read(c *fiber.Ctx) error {
 		})
 	}
 
-	user_id, err := strconv.Atoi(claims.Issuer)
-
-	listCache, existsOnCache := l.cache.Get(fmt.Sprintf("%d_%s", user_id, id))
+	listCache, existsOnCache := l.cache.Get(fmt.Sprintf("%s_%s", claims.Issuer, id))
 
 	if !existsOnCache {
 		var list models.List
-		if err := database.DB.Where("user_id=? AND id=?", user_id, id).Find(&list).Error; err != nil {
+		if err := database.DB.Where("user_id=? AND id=?", claims.Issuer, id).Find(&list).Error; err != nil {
 			c.Status(fiber.StatusBadRequest)
 			return c.JSON(fiber.Map{
 				"message": "error finding the list",
@@ -120,7 +120,7 @@ func (l *listServiceImpl) Read(c *fiber.Ctx) error {
 			})
 		}
 
-		l.cache.SetDefault(fmt.Sprintf("%d_%s", user_id, id), list)
+		l.cache.SetDefault(fmt.Sprintf("%s_%s", claims.Issuer, id), list)
 
 		return c.JSON(list)
 	}
@@ -138,13 +138,11 @@ func (l *listServiceImpl) ReadAll(c *fiber.Ctx) error {
 		})
 	}
 
-	user_id, err := strconv.Atoi(claims.Issuer)
-
-	listsCache, existsOnCache := l.cache.Get(fmt.Sprintf("%d", user_id))
+	_, existsOnCache := l.cache.Get(claims.Issuer)
 
 	if !existsOnCache {
 		var lists []models.List
-		if err := database.DB.Where("user_id=?", user_id).Find(&lists).Error; err != nil {
+		if err := database.DB.Where("user_id=?", claims.Issuer).Find(&lists).Error; err != nil {
 			c.Status(fiber.StatusBadRequest)
 			return c.JSON(fiber.Map{
 				"message": "error finding the list",
@@ -162,12 +160,17 @@ func (l *listServiceImpl) ReadAll(c *fiber.Ctx) error {
 			}
 		}
 
-		l.cache.SetDefault(fmt.Sprintf("%d", user_id), lists)
+		l.cache.SetDefault(claims.Issuer, true)
+		for _, list := range lists {
+			l.cache.SetDefault(fmt.Sprintf("%s_%d", claims.Issuer, list.ID), list)
+		}
 
 		return c.JSON(lists)
 	}
 
-	return c.JSON(listsCache)
+	lists := l.getCacheLists(claims.Issuer)
+
+	return c.JSON(lists)
 }
 
 func (l *listServiceImpl) Update(c *fiber.Ctx) error {
@@ -187,10 +190,8 @@ func (l *listServiceImpl) Update(c *fiber.Ctx) error {
 		return err
 	}
 
-	user_id, err := strconv.Atoi(claims.Issuer)
-
 	var list models.List
-	if err := database.DB.Where("user_id=? AND id=?", user_id, id).Find(&list).Error; err != nil {
+	if err := database.DB.Where("user_id=? AND id=?", claims.Issuer, id).Find(&list).Error; err != nil {
 		c.Status(fiber.StatusInternalServerError)
 		return c.JSON(fiber.Map{
 			"message": "error finding the list",
@@ -204,24 +205,13 @@ func (l *listServiceImpl) Update(c *fiber.Ctx) error {
 	if bodyData.Symbols != nil {
 		var symbol models.Symbol
 		database.DB.Where("list_id=?", id).Delete(&symbol)
-		// var symbolIds []uint
-		// for i, e := range bodyData.Symbols {
-		// 	database.DB.Where("symbol=? AND list_id=?", e.Symbol, e.ListID).Find(&symbol)
-
-		// 	if symbol.ID != 0 {
-		// 		bodyData.Symbols[i].ID = symbol.ID
-		// 		symbolIds = append(symbolIds, symbol.ID)
-		// 	}
-		// }
-		// database.DB.Where("list_id=? AND id NOT IN ?", list.ID, symbolIds).Delete(&models.Symbol{})
 
 		list.Symbols = bodyData.Symbols
 	}
 
 	database.DB.Where("id=?", id).Save(&list)
 
-	l.cache.Delete(fmt.Sprintf("%d", user_id))
-	l.cache.Delete(fmt.Sprintf("%d_%s", user_id, id))
+	l.cache.SetDefault(fmt.Sprintf("%s_%s", claims.Issuer, id), list)
 
 	return c.JSON(list)
 }
@@ -237,8 +227,6 @@ func (l *listServiceImpl) Delete(c *fiber.Ctx) error {
 			"message": "unauthenticated",
 		})
 	}
-
-	user_id, err := strconv.Atoi(claims.Issuer)
 
 	var list models.List
 	database.DB.Where("id=?", id).Find(&list)
@@ -256,8 +244,7 @@ func (l *listServiceImpl) Delete(c *fiber.Ctx) error {
 		})
 	}
 
-	l.cache.Delete(fmt.Sprintf("%d", user_id))
-	l.cache.Delete(fmt.Sprintf("%d_%s", user_id, id))
+	l.cache.Delete(fmt.Sprintf("%s_%s", claims.Issuer, id))
 
 	return c.JSON(fiber.Map{
 		"message": "List successfully deleted",
@@ -275,8 +262,6 @@ func (l *listServiceImpl) DeleteSymbol(c *fiber.Ctx) error {
 			"message": "unauthenticated",
 		})
 	}
-
-	user_id, err := strconv.Atoi(claims.Issuer)
 
 	var symbol models.Symbol
 	database.DB.Where("id=?", id).Find(&symbol)
@@ -297,15 +282,36 @@ func (l *listServiceImpl) DeleteSymbol(c *fiber.Ctx) error {
 		})
 	}
 
-	l.cache.Delete(fmt.Sprintf("%d", user_id))
-	l.cache.Delete(fmt.Sprintf("%d_%d", user_id, symbol.ListID))
+	//Cache handling
+	cacheKey := fmt.Sprintf("%s_%d", claims.Issuer, symbol.ListID)
+
+	listCache, existsOnCache := l.cache.Get(cacheKey)
+
+	if existsOnCache {
+		cacheAsList := listCache.(models.List)
+		SymbolsCopy := make([]models.Symbol, len(cacheAsList.Symbols))
+		copy(SymbolsCopy, cacheAsList.Symbols)
+
+		//Delete a symbol
+		symbolID, _ := strconv.Atoi(id)
+		for i, e := range SymbolsCopy {
+			if e.ID == uint(symbolID) {
+				SymbolsCopy[i] = SymbolsCopy[len(SymbolsCopy)-1]
+				SymbolsCopy = SymbolsCopy[:len(SymbolsCopy)-1]
+				break
+			}
+		}
+		//-----------------
+		cacheAsList.Symbols = SymbolsCopy
+
+		l.cache.SetDefault(cacheKey, cacheAsList)
+	}
+	//-----------------
 
 	return c.JSON(fiber.Map{
 		"message": "Symbol successfully deleted",
 	})
 }
-
-const MaxSimbolsAmount = 50
 
 func (l *listServiceImpl) CreateSymbol(c *fiber.Ctx) error {
 	claims, err := middleware.Auth(l.secret, c)
@@ -316,8 +322,6 @@ func (l *listServiceImpl) CreateSymbol(c *fiber.Ctx) error {
 			"message": "unauthenticated",
 		})
 	}
-
-	user_id, err := strconv.Atoi(claims.Issuer)
 
 	var bodyData models.Symbol
 	if err := c.BodyParser(&bodyData); err != nil {
@@ -359,7 +363,33 @@ func (l *listServiceImpl) CreateSymbol(c *fiber.Ctx) error {
 		})
 	}
 
-	l.cache.Delete(fmt.Sprintf("%d", user_id))
-	l.cache.Delete(fmt.Sprintf("%d_%d", user_id, bodyData.ListID))
+	//Cache Handling
+	cacheKey := fmt.Sprintf("%s_%d", claims.Issuer, bodyData.ListID)
+
+	listCache, existsOnCache := l.cache.Get(cacheKey)
+
+	if existsOnCache {
+		cacheAsList := listCache.(models.List)
+		SymbolsCopy := make([]models.Symbol, len(cacheAsList.Symbols))
+		copy(SymbolsCopy, cacheAsList.Symbols)
+
+		cacheAsList.Symbols = append(SymbolsCopy, bodyData)
+		l.cache.SetDefault(cacheKey, cacheAsList)
+	}
+
+	//--------------------
 	return c.JSON(bodyData)
+}
+
+func (l *listServiceImpl) getCacheLists(userID string) []models.List {
+	itemsMap := l.cache.Items()
+	var lists []models.List
+
+	for k := range itemsMap {
+		if strings.Contains(k, fmt.Sprintf("%s_", userID)) {
+			lists = append(lists, itemsMap[k].Object.(models.List))
+		}
+	}
+
+	return lists
 }
